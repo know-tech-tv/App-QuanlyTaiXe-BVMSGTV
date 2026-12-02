@@ -1,4 +1,4 @@
-const CACHE = 'dieu-phoi-xe-bvmsgtv-shell-v3.0.0'
+const CACHE = 'dieu-phoi-xe-bvmsgtv-shell-v3.1.0'
 
 self.addEventListener('install', (event) => {
   const scope = self.registration.scope

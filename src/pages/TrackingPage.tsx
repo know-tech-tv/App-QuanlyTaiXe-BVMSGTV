@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useData } from '../context/DataContext'
 import { Icon } from '../components/Icon'
 import { fetchNavicomVehicleState, type NavicomVehicleState } from '../lib/navicom'
@@ -9,7 +9,9 @@ import { NavicomCameraPane } from '../components/NavicomCameraPane'
 import { GATEWAY_FAILURES_BEFORE_ERROR, useCameraLifecycle } from '../lib/navicomCamera'
 import type { Trip, Vehicle } from '../types/models'
 
-const POLL_MS = 5_000
+// 3 giây: phát hiện xe vừa nổ máy nhanh để camera lên ngay. Gateway gộp các request
+// trùng và nhớ kết quả 2,5 giây nên không làm tăng tải lên CMSV6.
+const POLL_MS = 3_000
 type FilterKey = 'all' | 'online' | 'moving' | 'stopped' | 'offline' | 'warning'
 type VehicleStateMap = Record<string, NavicomVehicleState | null>
 
@@ -34,7 +36,6 @@ export function TrackingPage() {
   const [selectedVehicleId, setSelectedVehicleId] = useState<string>(() => vehicles[0]?.id ?? '')
   const [events, setEvents] = useState<FleetEvent[]>(() => loadNavicomEvents().filter((event) => event.type !== 'offline'))
   const [refreshing, setRefreshing] = useState(false)
-  const [refreshNonce, setRefreshNonce] = useState(0)
 
   useEffect(() => {
     const openFocusedVehicle = (recordId?: string | null) => {
@@ -63,75 +64,80 @@ export function TrackingPage() {
     if (!vehicles.some((vehicle) => vehicle.id === selectedVehicleId)) setSelectedVehicleId(vehicles[0].id)
   }, [selectedVehicleId, vehicles])
 
+  // v3.1: mỗi xe được hỏi độc lập. Lần hỏi định kỳ KHÔNG hủy lần đang chạy (trước đây cứ
+  // 5 giây lại hủy, nên khi gateway trả lời chậm hơn 5 giây thì trang không bao giờ có dữ liệu).
+  // Nút "Làm mới" hủy lần đang chạy và hỏi lại ngay, bỏ qua bộ nhớ đệm của gateway.
+  const inFlightRef = useRef(new Map<string, AbortController>())
+  const [refreshingIds, setRefreshingIds] = useState<Record<string, boolean>>({})
+  const [checkedAt, setCheckedAt] = useState<Record<string, string>>({})
+
+  const applyResult = useCallback((vehicleId: string, state: NavicomVehicleState | null, error: string | null) => {
+    const prior = previousStatesRef.current[vehicleId] ?? null
+    if (state) {
+      previousStatesRef.current = { ...previousStatesRef.current, [vehicleId]: state }
+      setLiveStatuses((current) => ({ ...current, [vehicleId]: classifyNavicomState(state, prior) }))
+      setStates((current) => ({ ...current, [vehicleId]: state }))
+      setCheckedAt((current) => ({ ...current, [vehicleId]: new Date().toISOString() }))
+    } else if (error) {
+      setLiveStatuses((current) => ({ ...current, [vehicleId]: current[vehicleId] ?? 'offline' }))
+    }
+    setErrors((current) => {
+      const next = { ...current }
+      if (error) next[vehicleId] = error
+      else if (state) delete next[vehicleId]
+      return next
+    })
+    // Đếm số lần lỗi liên tiếp: 1 lần lỗi không được làm gỡ trình phát camera.
+    setFailures((current) => error
+      ? { ...current, [vehicleId]: (current[vehicleId] ?? 0) + 1 }
+      : state ? { ...current, [vehicleId]: 0 } : current)
+  }, [])
+
+  const fetchVehicle = useCallback(async (vehicle: Vehicle, fresh = false) => {
+    const running = inFlightRef.current.get(vehicle.id)
+    if (running) {
+      if (!fresh) return
+      running.abort()
+    }
+    const controller = new AbortController()
+    inFlightRef.current.set(vehicle.id, controller)
+    if (fresh) setRefreshingIds((current) => ({ ...current, [vehicle.id]: true }))
+    try {
+      const state = await fetchNavicomVehicleState(vehicle.navicom_device_id?.trim() ?? '', 2, controller.signal, { fresh })
+      if (!controller.signal.aborted) applyResult(vehicle.id, state, null)
+    } catch (error) {
+      if (!controller.signal.aborted) applyResult(vehicle.id, null, error instanceof Error ? error.message : String(error))
+    } finally {
+      if (inFlightRef.current.get(vehicle.id) === controller) {
+        inFlightRef.current.delete(vehicle.id)
+        if (fresh) setRefreshingIds((current) => ({ ...current, [vehicle.id]: false }))
+      }
+    }
+  }, [applyResult])
+
   useEffect(() => {
     let stopped = false
-    let controllers: AbortController[] = []
-
-    async function poll(showLoading = false) {
-      controllers.forEach((controller) => controller.abort())
-      controllers = []
-      if (showLoading) setRefreshing(true)
-
-      const entries = await Promise.all(vehicles.map(async (vehicle) => {
-        const controller = new AbortController()
-        controllers.push(controller)
-        const deviceId = vehicle.navicom_device_id?.trim() ?? ''
-        try {
-          const state = await fetchNavicomVehicleState(deviceId, 2, controller.signal)
-          return { vehicle, state, error: null as string | null }
-        } catch (error) {
-          if (error instanceof DOMException && error.name === 'AbortError') return { vehicle, state: null, error: null }
-          return { vehicle, state: null, error: error instanceof Error ? error.message : String(error) }
-        }
-      }))
-
-      if (stopped) return
-      const priorStates = previousStatesRef.current
-      setLiveStatuses((current) => {
-        const next = { ...current }
-        for (const entry of entries) {
-          if (entry.state) next[entry.vehicle.id] = classifyNavicomState(entry.state, priorStates[entry.vehicle.id] ?? null)
-          else if (entry.error) next[entry.vehicle.id] = current[entry.vehicle.id] ?? 'offline'
-        }
-        return next
-      })
-      const nextPrevious = { ...priorStates }
-      for (const entry of entries) if (entry.state) nextPrevious[entry.vehicle.id] = entry.state
-      previousStatesRef.current = nextPrevious
-      setStates((current) => {
-        const next = { ...current }
-        for (const entry of entries) if (entry.state) next[entry.vehicle.id] = entry.state
-        return next
-      })
-      setErrors((current) => {
-        const next = { ...current }
-        for (const entry of entries) {
-          if (entry.error) next[entry.vehicle.id] = entry.error
-          else if (entry.state) delete next[entry.vehicle.id]
-        }
-        return next
-      })
-      // Đếm số lần lỗi liên tiếp: 1 lần poll lỗi không được làm gỡ trình phát camera.
-      setFailures((current) => {
-        const next = { ...current }
-        for (const entry of entries) {
-          if (entry.error) next[entry.vehicle.id] = (current[entry.vehicle.id] ?? 0) + 1
-          else if (entry.state) next[entry.vehicle.id] = 0
-        }
-        return next
-      })
-
-      if (showLoading) setRefreshing(false)
+    const inFlight = inFlightRef.current
+    const tick = () => {
+      if (stopped || document.hidden) return
+      vehicles.forEach((vehicle) => void fetchVehicle(vehicle))
     }
-
-    void poll(true)
-    const timer = window.setInterval(() => void poll(false), POLL_MS)
+    tick()
+    const timer = window.setInterval(tick, POLL_MS)
+    document.addEventListener('visibilitychange', tick)
     return () => {
       stopped = true
-      controllers.forEach((controller) => controller.abort())
       window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', tick)
+      inFlight.forEach((controller) => controller.abort())
+      inFlight.clear()
     }
-  }, [refreshNonce, vehicles])
+  }, [fetchVehicle, vehicles])
+
+  async function refreshAll() {
+    setRefreshing(true)
+    try { await Promise.all(vehicles.map((vehicle) => fetchVehicle(vehicle, true))) } finally { setRefreshing(false) }
+  }
 
   const fleetItems = useMemo(() => vehicles.map((vehicle) => {
     const state = states[vehicle.id] ?? null
@@ -140,8 +146,8 @@ export function TrackingPage() {
     const driverId = activeTrip?.driver_id || vehicle.regular_driver_id
     const driver = data.profiles.find((profile) => profile.id === driverId)
     const warnings = vehicleWarnings(vehicle, status)
-    return { vehicle, state, status, activeTrip, driver, warnings, error: errors[vehicle.id], failures: failures[vehicle.id] ?? 0 }
-  }), [data.profiles, data.trips, errors, failures, liveStatuses, states, vehicles])
+    return { vehicle, state, status, activeTrip, driver, warnings, error: errors[vehicle.id], failures: failures[vehicle.id] ?? 0, checkedAt: checkedAt[vehicle.id] ?? null, refreshing: Boolean(refreshingIds[vehicle.id]) }
+  }), [checkedAt, data.profiles, data.trips, errors, failures, liveStatuses, refreshingIds, states, vehicles])
 
   const metrics = useMemo(() => ({
     total: fleetItems.length,
@@ -183,8 +189,8 @@ export function TrackingPage() {
         <h2>Theo dõi xe realtime</h2>
         <p>GPS và camera lấy trực tiếp từ Navicom. Không sử dụng GPS điện thoại tài xế.</p>
       </div>
-      <button type="button" className="secondary-button compact fleet-refresh" onClick={() => setRefreshNonce((value) => value + 1)} disabled={refreshing}>
-        <Icon name="refresh" size={15} /> {refreshing ? 'Đang cập nhật' : 'Làm mới'}
+      <button type="button" className="secondary-button compact fleet-refresh" onClick={() => void refreshAll()} disabled={refreshing}>
+        <Icon name="refresh" size={15} /> {refreshing ? 'Đang cập nhật...' : 'Làm mới tất cả'}
       </button>
     </section>
 
@@ -222,11 +228,11 @@ export function TrackingPage() {
 
         <main className="fleet-live-workspace">
           <section className="panel fleet-map-panel">
-            <div className="panel-header"><div><h2>Bản đồ đội xe</h2><p>Marker tự cập nhật theo GPS Navicom mỗi 5 giây.</p></div><span className="fleet-live-pill"><i /> Realtime</span></div>
+            <div className="panel-header"><div><h2>Bản đồ đội xe</h2><p>Marker tự cập nhật theo GPS Navicom mỗi 3 giây.</p></div><span className="fleet-live-pill"><i /> Realtime</span></div>
             <FleetRealtimeMap items={fleetItems} selectedVehicleId={selected?.vehicle.id ?? ''} onSelect={setSelectedVehicleId} />
           </section>
 
-          {selected && <VehicleCommandDetail key={selected.vehicle.id} item={selected} />}
+          {selected && <VehicleCommandDetail key={selected.vehicle.id} item={selected} onRefresh={() => void fetchVehicle(selected.vehicle, true)} />}
         </main>
       </div>
 
@@ -277,9 +283,11 @@ function makeItemShape(item: {
   warnings: string[]
   error?: string
   failures?: number
+  checkedAt?: string | null
+  refreshing?: boolean
 }) { return item }
 
-function VehicleCommandDetail({ item }: { item: ReturnType<typeof makeItemShape> }) {
+function VehicleCommandDetail({ item, onRefresh }: { item: ReturnType<typeof makeItemShape>; onRefresh: () => void }) {
   const [cameraMode, setCameraMode] = useState<'both' | 'front' | 'cabin'>('both')
   const status = STATUS_META[item.status]
   const camera = useCameraLifecycle(item.state, item.failures ?? 0)
@@ -294,7 +302,13 @@ function VehicleCommandDetail({ item }: { item: ReturnType<typeof makeItemShape>
         {item.vehicle.image_url ? <img src={item.vehicle.image_url} alt="" /> : <span><Icon name="bus" size={24} /></span>}
         <div><span>XE ĐANG THEO DÕI</span><h2>{item.vehicle.plate_number}</h2><p>{item.vehicle.vehicle_name} · {item.vehicle.vehicle_type}</p></div>
       </div>
-      <span className={`fleet-status-badge large ${status.tone}`}><i />{status.label}</span>
+      <div className="fleet-detail-actions">
+        <span className={`fleet-status-badge large ${status.tone}`}><i />{status.label}</span>
+        <button type="button" className="fleet-quick-refresh" onClick={() => { onRefresh(); camera.reload() }} disabled={item.refreshing}>
+          <Icon name="refresh" size={14} />{item.refreshing ? 'Đang cập nhật...' : 'Cập nhật trạng thái'}
+        </button>
+        <small>{item.checkedAt ? `Kiểm tra lúc ${formatTime(item.checkedAt)}` : 'Đang kết nối...'}</small>
+      </div>
     </div>
 
     <div className="fleet-detail-summary">
@@ -324,6 +338,11 @@ function VehicleCommandDetail({ item }: { item: ReturnType<typeof makeItemShape>
       {camera.liveness === 'online' && item.state?.online_since && <div className="camera-reconnect-note"><Icon name="activity" size={14} />Thiết bị online từ {formatDateTime(item.state.online_since)} · camera tự kết nối lại mỗi khi xe nổ máy.</div>}
     </div>
   </section>
+}
+
+function formatTime(iso: string) {
+  const date = new Date(iso)
+  return Number.isNaN(date.getTime()) ? '—' : date.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
 }
 
 function FleetRealtimeMap({ items, selectedVehicleId, onSelect }: { items: Array<ReturnType<typeof makeItemShape>>; selectedVehicleId: string; onSelect: (id: string) => void }) {

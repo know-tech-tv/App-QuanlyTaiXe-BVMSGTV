@@ -6,7 +6,7 @@ import { GATEWAY_FAILURES_BEFORE_ERROR, useCameraLifecycle } from '../lib/navico
 import { formatDateTime } from '../lib/utils'
 import { fetchNavicomVehicleState, type NavicomCameraChannel, type NavicomVehicleState } from '../lib/navicom'
 
-const NAVICOM_POLL_MS = 5_000
+const NAVICOM_POLL_MS = 3_000
 
 export function NavicomMonitor({ vehicle, compact = false }: { vehicle: Vehicle | null | undefined; compact?: boolean }) {
   const [state, setState] = useState<NavicomVehicleState | null>(null)
@@ -29,27 +29,32 @@ export function NavicomMonitor({ vehicle, compact = false }: { vehicle: Vehicle 
     let stopped = false
     let controller: AbortController | null = null
 
-    async function load(showLoading = false) {
+    // v3.1: lần hỏi định kỳ không hủy lần đang chạy (gateway chậm hơn chu kỳ hỏi thì trước
+    // đây không bao giờ nhận được dữ liệu). Nút làm mới (refreshKey > 0) hỏi thẳng CMSV6.
+    async function load(showLoading = false, fresh = false) {
+      if (controller && !fresh) return
       controller?.abort()
-      controller = new AbortController()
+      const current = new AbortController()
+      controller = current
       if (showLoading) setLoading(true)
       try {
-        const next = await fetchNavicomVehicleState(deviceId, vehicle?.navicom_channel_count, controller.signal)
-        if (stopped) return
+        const next = await fetchNavicomVehicleState(deviceId, vehicle?.navicom_channel_count, current.signal, { fresh })
+        if (stopped || current.signal.aborted) return
         setState(next)
         setError(null)
         setFailures(0)
       } catch (err) {
-        if (stopped || (err instanceof DOMException && err.name === 'AbortError')) return
+        if (stopped || current.signal.aborted) return
         setError(err instanceof Error ? err.message : String(err))
         setFailures((value) => value + 1)
       } finally {
-        if (!stopped) setLoading(false)
+        if (controller === current) controller = null
+        if (!stopped && controller == null) setLoading(false)
       }
     }
 
-    void load(true)
-    const timer = window.setInterval(() => void load(false), NAVICOM_POLL_MS)
+    void load(true, refreshKey > 0)
+    const timer = window.setInterval(() => { if (!document.hidden) void load(false) }, NAVICOM_POLL_MS)
     return () => {
       stopped = true
       controller?.abort()
@@ -119,7 +124,7 @@ function NavicomRealtimeMap({ lat, lng, plateNumber, speedKph, updatedAt, addres
     <div className="navicom-map-head">
       <div>
         <span className="navicom-map-live-dot" />
-        <div><strong>Vị trí xe realtime</strong><small>Tự cập nhật từ GPS Navicom mỗi 5 giây</small></div>
+        <div><strong>Vị trí xe realtime</strong><small>Tự cập nhật từ GPS Navicom mỗi 3 giây</small></div>
       </div>
       <a href={externalUrl} target="_blank" rel="noreferrer" className="navicom-map-external" aria-label="Mở bản đồ lớn">Mở rộng</a>
     </div>

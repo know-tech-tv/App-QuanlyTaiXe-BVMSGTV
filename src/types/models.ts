@@ -165,6 +165,11 @@ export interface Trip {
   location_updated_at?: string | null
   /** v3.0.0: chuyến được nối tiếp từ chuyến này (dùng KM cuối làm KM đầu). */
   chained_from_trip_id?: string | null
+  /** v3.1.0: chuyến về được hệ thống tạo kèm chuyến đi này. */
+  return_of_trip_id?: string | null
+  /** v3.1.0: báo cáo tài xế bổ sung sau cho chuyến nhanh/đột xuất. */
+  adhoc_report?: string | null
+  adhoc_reported_at?: string | null
   created_by?: string | null
   created_at: string
   updated_at: string
@@ -327,7 +332,8 @@ export interface CreateAdhocTripInput {
   purpose: TripPurpose
   pickup: string
   destination: string
-  adhoc_reason: string
+  /** v3.1.0: để trống = chuyến nhanh, tài xế bổ sung báo cáo sau. */
+  adhoc_reason?: string
   contact_name?: string
   contact_phone?: string
   passenger_count?: number

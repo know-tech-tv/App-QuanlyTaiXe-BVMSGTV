@@ -40,6 +40,8 @@ interface DataContextValue {
   reviewAdhocTrip(id: string, status: Exclude<AdhocReportStatus, 'pending_review'>, note?: string): Promise<Trip>
   updateTrip(id: string, changes: Partial<Trip>): Promise<Trip>
   chainTrip(fromTripId: string, toTripId: string): Promise<Trip>
+  createReturnTrip(tripId: string, scheduledStart: string, expectedEnd: string): Promise<Trip>
+  submitAdhocReport(tripId: string, report: string): Promise<Trip>
   createChainedAdhocTrip(fromTripId: string, input: CreateAdhocTripInput): Promise<Trip>
   updateTripLocation(id: string, lat: number, lng: number): Promise<Trip>
   deleteTrip(id: string): Promise<void>
@@ -168,6 +170,8 @@ export function DataProvider({ children }: { children: ReactNode }) {
     reviewAdhocTrip: (id, status, note) => run(() => backend.reviewAdhocTrip(id, status, note)),
     updateTrip: (id, changes) => run(() => backend.updateTrip(id, changes)),
     chainTrip: (fromTripId, toTripId) => run(() => backend.chainTrip(fromTripId, toTripId)),
+    createReturnTrip: (tripId, scheduledStart, expectedEnd) => run(() => backend.createReturnTrip(tripId, scheduledStart, expectedEnd)),
+    submitAdhocReport: (tripId, report) => run(() => backend.submitAdhocReport(tripId, report)),
     // Chuyến nối đột xuất: tạo chuyến đột xuất (đã nhận) rồi nối KM từ chuyến trước.
     createChainedAdhocTrip: (fromTripId, input) => run(async () => {
       const created = await backend.createAdhocTrip(input, user!.id)

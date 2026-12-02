@@ -8,6 +8,11 @@ const mode = process.env.NAVICOM_MODE || 'unconfigured'
 
 const allowedRoles = new Set(['director', 'fleet', 'dispatcher', 'admin'])
 
+// v3.1: nhớ kết quả xác thực 60 giây theo token để mỗi lần hỏi trạng thái xe
+// (3–5 giây/lần) không phải gọi Supabase 2 lần.
+const authCache = new Map()
+const AUTH_CACHE_MS = 60_000
+
 async function authorizeRequest(req) {
   if (String(process.env.NAVICOM_SKIP_AUTH || '').toLowerCase() === 'true') return { ok: true, role: 'local-test' }
   const supabaseUrl = String(process.env.SUPABASE_URL || '').replace(/\/$/, '')
@@ -15,6 +20,17 @@ async function authorizeRequest(req) {
   if (!supabaseUrl || !anonKey) throw new Error('Gateway thiếu SUPABASE_URL hoặc SUPABASE_ANON_KEY để xác thực phân quyền.')
   const authorization = String(req.headers.authorization || '')
   if (!authorization.startsWith('Bearer ')) return { ok: false, status: 401, message: 'Thiếu phiên đăng nhập hợp lệ.' }
+  const cached = authCache.get(authorization)
+  if (cached && Date.now() - cached.at < AUTH_CACHE_MS) return cached.result
+  const result = await verifyWithSupabase(supabaseUrl, anonKey, authorization)
+  if (result.ok) {
+    if (authCache.size > 500) authCache.clear()
+    authCache.set(authorization, { at: Date.now(), result })
+  }
+  return result
+}
+
+async function verifyWithSupabase(supabaseUrl, anonKey, authorization) {
 
   const userResponse = await fetch(`${supabaseUrl}/auth/v1/user`, {
     headers: { Authorization: authorization, apikey: anonKey },
@@ -193,7 +209,8 @@ const server = http.createServer(async (req, res) => {
       const auth = await authorizeRequest(req)
       if (!auth.ok) return json(res, auth.status, { message: auth.message })
       const channelCount = Number(url.searchParams.get('channels') || 0)
-      const state = await getVehicleState(decodeURIComponent(match[1]), { channelCount })
+      const fresh = url.searchParams.get('fresh') === '1'
+      const state = await getVehicleState(decodeURIComponent(match[1]), { channelCount, fresh })
       return json(res, 200, state)
     }
 

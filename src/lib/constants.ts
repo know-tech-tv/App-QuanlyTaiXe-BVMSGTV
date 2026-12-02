@@ -1,4 +1,4 @@
-import type { AdhocReportStatus, ExpenseType, IncidentType, TripPurpose, UserRole, VehicleStatus } from '../types/models'
+import type { AdhocReportStatus, ExpenseType, IncidentType, Trip, TripPurpose, UserRole, VehicleStatus } from '../types/models'
 
 export const ROLE_LABELS: Record<UserRole, string> = {
   driver: 'Tài xế',
@@ -61,6 +61,16 @@ export const ADHOC_REPORT_LABELS: Record<AdhocReportStatus, string> = {
   pending_review: 'Chờ Hành chính/Điều phối xác nhận',
   acknowledged: 'Đã xác nhận báo cáo',
   flagged: 'Cần tài xế giải trình',
+}
+
+/** v3.1.0: nội dung báo cáo chuyến nhanh = lý do lúc tạo + báo cáo/giải trình bổ sung sau. */
+export function adhocReportText(trip: Pick<Trip, 'adhoc_reason' | 'adhoc_report'>) {
+  return [trip.adhoc_reason, trip.adhoc_report].map((item) => item?.trim()).filter(Boolean).join(' · ')
+}
+
+/** Chuyến nhanh tài xế chưa gửi báo cáo cho Hành chính. */
+export function adhocAwaitingReport(trip: Pick<Trip, 'is_adhoc' | 'status' | 'adhoc_reason' | 'adhoc_report' | 'adhoc_reported_at'>) {
+  return Boolean(trip.is_adhoc && trip.status !== 'cancelled' && !trip.adhoc_reported_at && !trip.adhoc_reason?.trim() && !trip.adhoc_report?.trim())
 }
 
 /** Thời gian (ms) coi một tài khoản vẫn đang trực tuyến dựa trên nhịp hoạt động gần nhất. */
