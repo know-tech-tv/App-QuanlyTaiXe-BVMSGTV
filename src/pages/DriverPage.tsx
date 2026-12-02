@@ -3,7 +3,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { Icon, iconFromEmoji } from '../components/Icon'
 import { useAuth } from '../context/AuthContext'
 import { useData } from '../context/DataContext'
-import { ADHOC_REPORT_LABELS, EXPENSE_ICONS, EXPENSE_LABELS, INCIDENT_LABELS, PURPOSE_LABELS } from '../lib/constants'
+import { ADHOC_REPORT_LABELS, EXPENSE_ICONS, EXPENSE_LABELS, INCIDENT_LABELS, PURPOSE_LABELS, adhocAwaitingReport, adhocReportText } from '../lib/constants'
 import { daysUntil, formatCurrency, formatDate, formatDateTime, safeNumber, toDateTimeLocal, todayKey } from '../lib/utils'
 import type { CreateAdhocTripInput, ExpenseType, IncidentType, Profile, Severity, Trip, TripPurpose, UpdateUserInput, Vehicle } from '../types/models'
 import { Modal } from '../components/Modal'
@@ -30,7 +30,7 @@ function getSavedOdometerAutoRead() {
   }
 }
 
-type Dialog = 'odometer' | 'expense' | 'incident' | 'trip' | 'profile' | 'adhoc' | 'chain-adhoc' | null
+type Dialog = 'odometer' | 'expense' | 'incident' | 'trip' | 'profile' | 'adhoc' | 'chain-adhoc' | 'adhoc-report' | null
 
 // Nối chuyến: chỉ gợi ý trong 12 giờ sau khi kết thúc chuyến trước (khớp RPC chain_trip).
 const CHAIN_WINDOW_MS = 12 * 60 * 60 * 1000
@@ -38,9 +38,10 @@ const CHAIN_DISMISS_KEY = 'bvmsgtv_chain_dismissed'
 
 export function DriverPage() {
   const { user, logout, mode, refreshUser } = useAuth()
-  const { data, loading, online, pending, syncNow, submitOdometer, createExpense, createIncident, createAdhocTrip, createChainedAdhocTrip, chainTrip, updateTrip, updateUser, changeOwnPassword } = useData()
+  const { data, loading, online, pending, syncNow, submitOdometer, createExpense, createIncident, createAdhocTrip, createChainedAdhocTrip, chainTrip, submitAdhocReport, updateTrip, updateUser, changeOwnPassword } = useData()
   const { browserPermission, requestBrowserPermission, refreshBrowserPermission } = useNotifications()
   const [dialog, setDialog] = useState<Dialog>(null)
+  const [reportTripId, setReportTripId] = useState<string | null>(null)
   const [message, setMessage] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const [permissionBusy, setPermissionBusy] = useState<'notification' | null>(null)
@@ -88,6 +89,10 @@ export function DriverPage() {
     ?? null
   const canCreateAdhoc = !currentTrip || !['ready', 'active'].includes(currentTrip.status)
   const recentAdhocTrips = trips.filter((trip) => trip.is_adhoc).sort((a, b) => new Date(b.scheduled_start).getTime() - new Date(a.scheduled_start).getTime()).slice(0, 5)
+  // v3.1.0: chuyến nhanh chưa báo cáo hoặc bị yêu cầu giải trình → nhắc tài xế gửi cho Hành chính.
+  const adhocNeedingReport = trips.filter((trip) => adhocAwaitingReport(trip) || (trip.is_adhoc && trip.adhoc_report_status === 'flagged' && trip.status !== 'cancelled'))
+  const reportTrip = reportTripId ? trips.find((trip) => trip.id === reportTripId) ?? null : null
+  function openReport(tripId: string) { setReportTripId(tripId); setDialog('adhoc-report') }
   const todayCompleted = trips.filter((trip) => trip.status === 'completed' && todayKey(new Date(trip.ended_at ?? trip.updated_at)) === todayKey())
   const vehicle = data.vehicles.find((item) => item.id === currentTrip?.vehicle_id) ?? data.vehicles.find((item) => item.regular_driver_id === user!.id) ?? null
   const readinessIssues = useMemo(() => vehicleReadinessIssues(vehicle), [vehicle])
@@ -251,7 +256,7 @@ export function DriverPage() {
 
         {loading ? <div className="driver-trip-card skeleton-card" /> : currentTrip ? (
           <article className="driver-trip-card driver-trip-card-modern" onClick={() => setDialog('trip')}>
-            <div className="trip-card-top"><span>{currentTrip.is_adhoc ? 'Chuyến đột xuất' : 'Chuyến đang phụ trách'}</span>{currentTrip.chained_from_trip_id && <span className="trip-chain-badge"><Icon name="link" size={12} />Chuyến nối</span>}<StatusBadge status={currentTrip.status} /></div>
+            <div className="trip-card-top"><span>{currentTrip.is_adhoc ? 'Chuyến đột xuất' : 'Chuyến đang phụ trách'}</span>{currentTrip.chained_from_trip_id && <span className="trip-chain-badge"><Icon name="link" size={12} />Chuyến nối</span>}{currentTrip.return_of_trip_id && <span className="trip-chain-badge return"><Icon name="refresh" size={12} />Chuyến về</span>}<StatusBadge status={currentTrip.status} /></div>
             <div className="driver-vehicle-line">
               <span><Icon name="bus" size={20} /></span>
               <div><strong>{vehicle?.plate_number ?? 'Chưa gán xe'}</strong><small>{vehicle?.vehicle_name || 'Chưa cập nhật tên xe'}</small></div>
@@ -283,7 +288,7 @@ export function DriverPage() {
 
         <button type="button" className="driver-adhoc-button" onClick={() => canCreateAdhoc ? setDialog('adhoc') : setMessage('Bạn đang có chuyến sẵn sàng hoặc đang chạy. Hãy hoàn tất chuyến đó trước khi tạo chuyến đột xuất.')} disabled={saving}>
           <span className="driver-adhoc-icon" aria-hidden="true"><Icon name="zap" size={20} /></span>
-          <span><strong>Tạo chuyến đột xuất</strong><small>Đi ngay, báo cáo lại Hành chính/Điều phối sau</small></span>
+          <span><strong>Thêm chuyến nhanh</strong><small>Chỉ cần điểm đến · đi ngay, báo cáo Hành chính sau</small></span>
           <span className="driver-primary-arrow"><Icon name="chevron-right" size={20} /></span>
         </button>
 
@@ -297,11 +302,20 @@ export function DriverPage() {
           </button>
         </section>
 
+        {adhocNeedingReport.length > 0 && <section className="driver-report-reminder" aria-label="Chuyến cần báo cáo">
+          <div className="driver-section-heading"><div><strong>Cần báo cáo cho Hành chính</strong><span>{adhocNeedingReport.length} chuyến nhanh chưa có báo cáo / cần giải trình</span></div></div>
+          {adhocNeedingReport.map((trip) => <button type="button" key={trip.id} className="driver-report-item" onClick={() => openReport(trip.id)} disabled={saving}>
+            <span className="driver-quick-icon warning"><Icon name="file" size={18} /></span>
+            <span><strong>{trip.pickup} → {trip.destination}</strong><small>{formatDateTime(trip.scheduled_start)} · {trip.adhoc_report_status === 'flagged' ? `Cần giải trình: ${trip.adhoc_review_note || 'xem yêu cầu'}` : 'Chưa gửi báo cáo'}</small></span>
+            <span className="driver-report-cta">{trip.adhoc_report_status === 'flagged' ? 'Giải trình' : 'Báo cáo'}</span>
+          </button>)}
+        </section>}
+
         {recentAdhocTrips.length > 0 && <section className="driver-adhoc-history">
           <div className="driver-section-heading"><div><strong>Chuyến đột xuất gần đây</strong><span>Trạng thái xác nhận của Hành chính/Điều phối</span></div></div>
           {recentAdhocTrips.map((trip) => <article key={trip.id} className={`driver-adhoc-item ${trip.adhoc_report_status ?? ''}`}>
-            <div><strong>{trip.destination}</strong><small>{formatDateTime(trip.scheduled_start)} · {trip.adhoc_reason || '—'}</small>{trip.adhoc_report_status === 'flagged' && trip.adhoc_review_note && <small className="driver-adhoc-note">Cần giải trình: {trip.adhoc_review_note}</small>}</div>
-            <span className={`adhoc-chip ${trip.adhoc_report_status ?? ''}`}>{trip.status === 'cancelled' ? 'Đã hủy' : ADHOC_REPORT_LABELS[trip.adhoc_report_status ?? 'pending_review']}</span>
+            <div><strong>{trip.destination}</strong><small>{formatDateTime(trip.scheduled_start)} · {adhocReportText(trip) || 'Chưa gửi báo cáo'}</small>{trip.adhoc_report_status === 'flagged' && trip.adhoc_review_note && <small className="driver-adhoc-note">Cần giải trình: {trip.adhoc_review_note}</small>}</div>
+            <span className={`adhoc-chip ${trip.adhoc_report_status ?? ''}`}>{trip.status === 'cancelled' ? 'Đã hủy' : adhocAwaitingReport(trip) ? 'Chưa báo cáo' : ADHOC_REPORT_LABELS[trip.adhoc_report_status ?? 'pending_review']}</span>
           </article>)}
         </section>}
 
@@ -353,7 +367,7 @@ export function DriverPage() {
         ownTrips={trips}
         saving={saving}
         onClose={() => setDialog(null)}
-        onSubmit={(input) => guarded(async () => { await createAdhocTrip(input) }, 'Đã tạo chuyến đột xuất. Hãy chụp KM đầu rồi bắt đầu chuyến. Hành chính/Điều phối sẽ xác nhận báo cáo sau.')}
+        onSubmit={(input) => guarded(async () => { await createAdhocTrip(input) }, input.adhoc_reason ? 'Đã tạo chuyến nhanh. Hãy chụp KM đầu rồi bắt đầu chuyến.' : 'Đã tạo chuyến nhanh. Hãy chụp KM đầu rồi bắt đầu chuyến; nhớ bổ sung báo cáo cho Hành chính sau.')}
       />}
       {dialog === 'chain-adhoc' && chainSource && <AdhocTripModal
         vehicles={data.vehicles}
@@ -363,6 +377,12 @@ export function DriverPage() {
         chainFrom={chainSource}
         onClose={() => setDialog(null)}
         onSubmit={(input) => guarded(async () => { await createChainedAdhocTrip(chainSource.id, input) }, 'Đã tạo chuyến nối đột xuất và bắt đầu ngay với KM cuối của chuyến trước.')}
+      />}
+      {dialog === 'adhoc-report' && reportTrip && <AdhocReportModal
+        trip={reportTrip}
+        saving={saving}
+        onClose={() => { setDialog(null); setReportTripId(null) }}
+        onSubmit={(report) => guarded(async () => { await submitAdhocReport(reportTrip.id, report); setReportTripId(null) }, 'Đã gửi báo cáo chuyến cho Hành chính.')}
       />}
       {dialog === 'odometer' && currentTrip && <OdometerModal trip={currentTrip} vehicleOdometer={vehicle?.odometer ?? 0} saving={saving} onClose={() => setDialog(null)} onSubmit={(phase, odometer, file) => guarded(async () => {
         if (phase === 'start' && odometer < (vehicle?.odometer ?? 0) - 10) throw new Error('Kilomet đầu nhỏ bất thường so với hồ sơ xe.')
@@ -569,9 +589,10 @@ function DriverProfileModal({
 
 function TripDetailModal({ trip, vehicleName, saving, onClose, onCancelAdhoc }: { trip: Trip; vehicleName: string; saving: boolean; onClose: () => void; onCancelAdhoc: () => void }) {
   const canCancelAdhoc = Boolean(trip.is_adhoc) && ['accepted', 'ready'].includes(trip.status) && trip.start_odometer == null && !trip.started_at
-  return <Modal title={trip.is_adhoc ? 'Chi tiết chuyến đột xuất' : 'Chi tiết chuyến'} onClose={onClose}>{trip.is_adhoc && <div className="adhoc-reason-box"><strong>Chuyến đột xuất:</strong> {trip.adhoc_reason || '—'}<br /><small>{ADHOC_REPORT_LABELS[trip.adhoc_report_status ?? 'pending_review']}</small></div>}<div className="detail-list"><div><span>Xe</span><strong>{vehicleName}</strong></div><div><span>Xuất phát</span><strong>{formatDateTime(trip.scheduled_start)}</strong></div><div><span>Dự kiến về</span><strong>{formatDateTime(trip.expected_end)}</strong></div><div><span>Điểm đón</span><strong>{trip.pickup}</strong></div><div><span>Điểm đến</span><strong>{trip.destination}</strong></div><div><span>Người liên hệ</span><strong>{trip.contact_name || '—'}</strong></div><div><span>Số điện thoại</span><strong>{trip.contact_phone ? <a href={`tel:${trip.contact_phone}`}>{trip.contact_phone}</a> : '—'}</strong></div><div><span>Loại chuyến</span><strong>{PURPOSE_LABELS[trip.purpose]}</strong></div><div><span>Ghi chú</span><strong>{trip.notes || '—'}</strong></div></div>{canCancelAdhoc && <button type="button" className="reject-button full" disabled={saving} onClick={onCancelAdhoc}>Hủy chuyến đột xuất</button>}</Modal>
+  return <Modal title={trip.is_adhoc ? 'Chi tiết chuyến đột xuất' : 'Chi tiết chuyến'} onClose={onClose}>{trip.is_adhoc && <div className="adhoc-reason-box"><strong>Chuyến nhanh:</strong> {adhocReportText(trip) || 'Chưa gửi báo cáo — bổ sung ở mục “Cần báo cáo cho Hành chính”.'}<br /><small>{adhocAwaitingReport(trip) ? 'Chưa báo cáo' : ADHOC_REPORT_LABELS[trip.adhoc_report_status ?? 'pending_review']}</small></div>}<div className="detail-list"><div><span>Xe</span><strong>{vehicleName}</strong></div><div><span>Xuất phát</span><strong>{formatDateTime(trip.scheduled_start)}</strong></div><div><span>Dự kiến về</span><strong>{formatDateTime(trip.expected_end)}</strong></div><div><span>Điểm đón</span><strong>{trip.pickup}</strong></div><div><span>Điểm đến</span><strong>{trip.destination}</strong></div><div><span>Người liên hệ</span><strong>{trip.contact_name || '—'}</strong></div><div><span>Số điện thoại</span><strong>{trip.contact_phone ? <a href={`tel:${trip.contact_phone}`}>{trip.contact_phone}</a> : '—'}</strong></div><div><span>Loại chuyến</span><strong>{PURPOSE_LABELS[trip.purpose]}</strong></div><div><span>Ghi chú</span><strong>{trip.notes || '—'}</strong></div></div>{canCancelAdhoc && <button type="button" className="reject-button full" disabled={saving} onClick={onCancelAdhoc}>Hủy chuyến đột xuất</button>}</Modal>
 }
 
+const QUICK_PURPOSES: TripPurpose[] = ['patient_pickup', 'patient_return', 'staff_transport', 'medicine_supply', 'administrative']
 const ADHOC_PURPOSES: TripPurpose[] = ['patient_pickup', 'patient_return', 'medicine_supply', 'staff_transport', 'board_business', 'administrative', 'community_exam', 'marketing_care', 'personal_other']
 
 function AdhocTripModal({ vehicles, defaultVehicleId, ownTrips, saving, chainFrom = null, onClose, onSubmit }: {
@@ -614,7 +635,6 @@ function AdhocTripModal({ vehicles, defaultVehicleId, ownTrips, saving, chainFro
     const now = Date.now()
     if (!form.vehicle_id) return setError('Vui lòng chọn xe.')
     if (!form.destination.trim()) return setError('Vui lòng nhập điểm đến.')
-    if (!form.adhoc_reason.trim()) return setError('Vui lòng nhập lý do phát sinh / người yêu cầu chuyến đột xuất.')
     if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return setError('Thời gian dự kiến về phải sau giờ xuất phát.')
     if (start < now - 2 * 60 * 60 * 1000 || start > now + 12 * 60 * 60 * 1000) return setError('Giờ xuất phát chuyến đột xuất phải trong khoảng 2 giờ trước đến 12 giờ tới.')
     const conflict = ownTrips.some((item) => {
@@ -629,7 +649,7 @@ function AdhocTripModal({ vehicles, defaultVehicleId, ownTrips, saving, chainFro
       purpose: form.purpose,
       pickup: form.pickup.trim(),
       destination: form.destination.trim(),
-      adhoc_reason: form.adhoc_reason.trim(),
+      adhoc_reason: form.adhoc_reason.trim() || undefined,
       contact_name: form.contact_name.trim(),
       contact_phone: form.contact_phone.trim(),
       passenger_count: Number(form.passenger_count) || 0,
@@ -639,16 +659,19 @@ function AdhocTripModal({ vehicles, defaultVehicleId, ownTrips, saving, chainFro
     })
   }
 
-  return <Modal title={chainFrom ? 'Tạo chuyến nối đột xuất' : 'Tạo chuyến đột xuất'} onClose={onClose}>
+  return <Modal title={chainFrom ? 'Chuyến nhanh nối tiếp' : 'Thêm chuyến nhanh'} onClose={onClose}>
     {chainFrom && <div className="adhoc-flow-note"><strong><Icon name="link" size={15} />Nối tiếp từ {chainFrom.destination}</strong><span>Chuyến mới dùng KM cuối {chainFrom.end_odometer?.toLocaleString('vi-VN')} của chuyến trước làm KM đầu và bắt đầu ngay, không cần chụp lại đồng hồ.</span></div>}
-    <div className="adhoc-flow-note"><strong><Icon name="zap" size={15} />Đi ngay, báo cáo sau</strong><span>Chuyến được tạo ở trạng thái “Đã nhận”. Tài xế chụp KM đầu → bắt đầu → chụp KM cuối như chuyến thường. Hành chính/Điều phối sẽ nhận thông báo và xác nhận báo cáo sau.</span></div>
+    <div className="adhoc-flow-note"><strong><Icon name="zap" size={15} />Đi ngay, báo cáo sau</strong><span>Chỉ cần chọn loại chuyến và nhập điểm đến. Lý do/người yêu cầu có thể để trống và bổ sung báo cáo cho Hành chính sau khi chạy xong.</span></div>
     <form className="adhoc-trip-form" onSubmit={submit}>
       <label>Xe sử dụng<select value={form.vehicle_id} onChange={(event) => setForm({ ...form, vehicle_id: event.target.value })} disabled={Boolean(chainFrom)} required>{eligibleVehicles.map((item) => <option key={item.id} value={item.id}>{item.plate_number} — {item.vehicle_name}{item.status === 'in_use' ? ' (đang chạy)' : ''}</option>)}</select></label>
       {selectedVehicle?.status === 'in_use' && <div className="form-warning">Xe này đang được ghi nhận là đang chạy. Kiểm tra lại trước khi tạo chuyến.</div>}
-      <label>Loại chuyến<select value={form.purpose} onChange={(event) => setForm({ ...form, purpose: event.target.value as TripPurpose })}>{ADHOC_PURPOSES.map((key) => <option key={key} value={key}>{PURPOSE_LABELS[key]}</option>)}</select></label>
-      <label>Lý do phát sinh / người yêu cầu *<textarea value={form.adhoc_reason} onChange={(event) => setForm({ ...form, adhoc_reason: event.target.value })} placeholder="Ví dụ: BS. An yêu cầu đón bệnh nhân cấp cứu tại xã Hòa Thuận" required /></label>
+      <div className="quick-purpose-chips" role="radiogroup" aria-label="Loại chuyến">{QUICK_PURPOSES.map((key) => <button type="button" key={key} role="radio" aria-checked={form.purpose === key} className={form.purpose === key ? 'active' : ''} onClick={() => setForm({ ...form, purpose: key })}>{PURPOSE_LABELS[key]}</button>)}</div>
+      <label>Điểm đến *<input value={form.destination} onChange={(event) => setForm({ ...form, destination: event.target.value })} placeholder="Xã, bệnh viện hoặc địa chỉ" required autoFocus /></label>
       <label>Điểm đón<input value={form.pickup} onChange={(event) => setForm({ ...form, pickup: event.target.value })} required /></label>
-      <label>Điểm đến *<input value={form.destination} onChange={(event) => setForm({ ...form, destination: event.target.value })} placeholder="Xã, bệnh viện hoặc địa chỉ" required /></label>
+      <label>Lý do / người yêu cầu (có thể báo cáo sau)<textarea value={form.adhoc_reason} onChange={(event) => setForm({ ...form, adhoc_reason: event.target.value })} placeholder="Ví dụ: BS. An yêu cầu đón bệnh nhân cấp cứu tại xã Hòa Thuận" rows={2} /></label>
+      <details className="quick-trip-more">
+      <summary>Thêm thông tin (không bắt buộc)</summary>
+      <label>Loại chuyến khác<select value={form.purpose} onChange={(event) => setForm({ ...form, purpose: event.target.value as TripPurpose })}>{ADHOC_PURPOSES.map((key) => <option key={key} value={key}>{PURPOSE_LABELS[key]}</option>)}</select></label>
       <div className="adhoc-form-row">
         <label>Giờ xuất phát<VietnamDateInput mode="datetime" value={form.scheduled_start} onChange={(value) => setForm({ ...form, scheduled_start: value })} required /></label>
         <label>Dự kiến về<VietnamDateInput mode="datetime" value={form.expected_end} onChange={(value) => setForm({ ...form, expected_end: value })} /></label>
@@ -659,14 +682,37 @@ function AdhocTripModal({ vehicles, defaultVehicleId, ownTrips, saving, chainFro
       </div>
       <label>Số người đi cùng<input type="number" min="0" inputMode="numeric" value={form.passenger_count} onChange={(event) => setForm({ ...form, passenger_count: event.target.value })} /></label>
       <label>Ghi chú<textarea value={form.notes} onChange={(event) => setForm({ ...form, notes: event.target.value })} placeholder="Thông tin thêm cho Hành chính/Điều phối" /></label>
+      </details>
       {!eligibleVehicles.length && <div className="form-error">Không có xe đủ điều kiện sử dụng.</div>}
       {error && <div className="form-error">{error}</div>}
-      <button className="primary-button full" disabled={saving || !eligibleVehicles.length}>{saving ? 'Đang tạo chuyến...' : chainFrom ? 'Tạo chuyến nối & bắt đầu ngay' : 'Tạo chuyến & bắt đầu chuẩn bị'}</button>
+      <button className="primary-button full" disabled={saving || !eligibleVehicles.length}>{saving ? 'Đang tạo chuyến...' : chainFrom ? 'Tạo chuyến nhanh & chạy ngay' : 'Tạo chuyến nhanh'}</button>
     </form>
   </Modal>
 }
 
 
+
+function AdhocReportModal({ trip, saving, onClose, onSubmit }: { trip: Trip; saving: boolean; onClose: () => void; onSubmit: (report: string) => void }) {
+  const [report, setReport] = useState(trip.adhoc_report ?? '')
+  const [error, setError] = useState<string | null>(null)
+  const flagged = trip.adhoc_report_status === 'flagged'
+  function submit(event: React.FormEvent) {
+    event.preventDefault()
+    const content = report.trim()
+    if (content.length < 5) return setError('Vui lòng ghi rõ lý do, người yêu cầu và nội dung chuyến.')
+    setError(null)
+    onSubmit(content)
+  }
+  return <Modal title={flagged ? 'Giải trình chuyến nhanh' : 'Báo cáo chuyến nhanh'} onClose={onClose}>
+    <div className="adhoc-flow-note"><strong><Icon name="file" size={15} />{trip.pickup} → {trip.destination}</strong><span>{formatDateTime(trip.scheduled_start)}{trip.start_odometer != null && trip.end_odometer != null ? ` · ${Math.max(0, trip.end_odometer - trip.start_odometer).toLocaleString('vi-VN')} km` : ''}{trip.adhoc_reason ? ` · Lý do ban đầu: ${trip.adhoc_reason}` : ''}</span></div>
+    {flagged && trip.adhoc_review_note && <div className="form-warning">Hành chính yêu cầu: {trip.adhoc_review_note}</div>}
+    <form className="adhoc-trip-form" onSubmit={submit}>
+      <label>Nội dung báo cáo *<textarea value={report} onChange={(event) => setReport(event.target.value)} rows={5} maxLength={2000} placeholder="Ai yêu cầu, lý do phát sinh, đón/trả ai, phát sinh gì trên đường..." required autoFocus /></label>
+      {error && <div className="form-error">{error}</div>}
+      <button className="primary-button full" disabled={saving}>{saving ? 'Đang gửi...' : 'Gửi báo cáo cho Hành chính'}</button>
+    </form>
+  </Modal>
+}
 
 function OdometerModal({ trip, vehicleOdometer, saving, onClose, onSubmit }: { trip: Trip; vehicleOdometer: number; saving: boolean; onClose: () => void; onSubmit: (phase: 'start' | 'end', odometer: number, file: File | null) => void }) {
   const suggestedPhase: 'start' | 'end' = trip.status === 'active' ? 'end' : 'start'

@@ -54,6 +54,8 @@ export interface BackendApi {
   reviewAdhocTrip(id: string, status: Exclude<AdhocReportStatus, 'pending_review'>, note?: string): Promise<Trip>
   updateTrip(id: string, changes: Partial<Trip>): Promise<Trip>
   chainTrip(fromTripId: string, toTripId: string): Promise<Trip>
+  createReturnTrip(tripId: string, scheduledStart: string, expectedEnd: string): Promise<Trip>
+  submitAdhocReport(tripId: string, report: string): Promise<Trip>
   updateTripLocation(id: string, lat: number, lng: number): Promise<Trip>
   deleteTrip(id: string): Promise<void>
   createChecklist(input: Omit<Checklist, 'id' | 'created_at'>): Promise<Checklist>
@@ -673,11 +675,11 @@ const supabaseBackend: BackendApi = {
   async createAdhocTrip(input, driverId) {
     if (!navigator.onLine) throw new Error('Cần kết nối mạng để tạo chuyến đột xuất (hệ thống phải kiểm tra trùng lịch xe).')
     const client = await requireSupabase()
-    const reason = input.adhoc_reason.trim()
-    if (!reason) throw new Error('Cần nhập lý do phát sinh chuyến đột xuất.')
+    // v3.1.0: lý do có thể để trống (chuyến nhanh) và bổ sung báo cáo sau.
+    const reason = input.adhoc_reason?.trim() ?? ''
     const payload = {
       ...input,
-      adhoc_reason: reason,
+      adhoc_reason: reason || null,
       id: uid('trip'),
       driver_id: driverId,
       created_by: driverId,
@@ -690,7 +692,36 @@ const supabaseBackend: BackendApi = {
       adhoc_report_status: 'pending_review',
     }
     const { data, error } = await client.from('trips').insert(payload).select().single()
-    if (error) throw new Error(friendlyTripError(error, 'Không thể tạo chuyến đột xuất.'))
+    if (error) {
+      if (!reason && /lý do phát sinh/i.test(error.message ?? '')) {
+        throw new Error('Máy chủ chưa hỗ trợ chuyến nhanh báo cáo sau. Hãy nhập lý do, hoặc Quản trị chạy supabase/migrate-v3.1.0-return-quick-trips.sql.')
+      }
+      throw new Error(friendlyTripError(error, 'Không thể tạo chuyến đột xuất.'))
+    }
+    return data as Trip
+  },
+  async createReturnTrip(tripId, scheduledStart, expectedEnd) {
+    if (!navigator.onLine) throw new Error('Cần kết nối mạng để tạo chuyến về.')
+    const client = await requireSupabase()
+    const { data, error } = await client.rpc('create_return_trip', { p_trip: tripId, p_start: scheduledStart, p_end: expectedEnd })
+    if (error) {
+      if (/function .*create_return_trip|could not find the function/i.test(error.message ?? '')) {
+        throw new Error('Máy chủ chưa hỗ trợ tạo chuyến về tự động. Quản trị cần chạy supabase/migrate-v3.1.0-return-quick-trips.sql.')
+      }
+      throw new Error(friendlyTripError(error, 'Không thể tạo chuyến về.'))
+    }
+    return data as Trip
+  },
+  async submitAdhocReport(tripId, report) {
+    if (!navigator.onLine) throw new Error('Cần kết nối mạng để gửi báo cáo cho Hành chính.')
+    const client = await requireSupabase()
+    const { data, error } = await client.rpc('submit_adhoc_report', { p_trip: tripId, p_report: report.trim() })
+    if (error) {
+      if (/function .*submit_adhoc_report|could not find the function/i.test(error.message ?? '')) {
+        throw new Error('Máy chủ chưa hỗ trợ báo cáo sau. Quản trị cần chạy supabase/migrate-v3.1.0-return-quick-trips.sql.')
+      }
+      throw new Error(getErrorMessage(error, 'Không thể gửi báo cáo chuyến.'))
+    }
     return data as Trip
   },
   async reviewAdhocTrip(id, status, note) {

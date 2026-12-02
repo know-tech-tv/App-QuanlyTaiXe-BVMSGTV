@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useAuth } from '../context/AuthContext'
 import { useData } from '../context/DataContext'
-import { ADHOC_REPORT_LABELS, EXPENSE_LABELS, INCIDENT_LABELS, PURPOSE_LABELS } from '../lib/constants'
+import { ADHOC_REPORT_LABELS, EXPENSE_LABELS, INCIDENT_LABELS, PURPOSE_LABELS, adhocAwaitingReport, adhocReportText } from '../lib/constants'
 import { formatCurrency, formatDate, formatDateTime, getErrorMessage, toDateTimeLocal, todayKey } from '../lib/utils'
 import type { AppData, CreateTripInput, Trip, TripPurpose, TripStatus } from '../types/models'
 import { Modal } from '../components/Modal'
@@ -38,7 +38,7 @@ const statusFilters: Array<{ value: TripFilter; label: string }> = [
 
 export function DispatchPage() {
   const { user } = useAuth()
-  const { data, createTrip, updateTrip, deleteTrip } = useData()
+  const { data, createTrip, createReturnTrip, updateTrip, deleteTrip } = useData()
   const role = user!.profile.role
   const canManage = role === 'dispatcher' || role === 'admin'
   const canFleetReview = role === 'fleet' || role === 'admin'
@@ -85,6 +85,8 @@ export function DispatchPage() {
           trip.contact_phone,
           trip.notes,
           trip.adhoc_reason,
+          trip.adhoc_report,
+          trip.return_of_trip_id ? 'chuyến về' : null,
           trip.is_adhoc ? 'đột xuất' : null,
           PURPOSE_LABELS[trip.purpose],
         ].some((value) => value?.toLocaleLowerCase('vi-VN').includes(normalizedQuery))
@@ -230,7 +232,9 @@ export function DispatchPage() {
           <div className="adhoc-review-main">
             <strong>{vehicle?.plate_number ?? 'Chưa rõ xe'} · {driver?.full_name ?? 'Chưa rõ tài xế'} <StatusBadge status={trip.status} /></strong>
             <span>{formatDateTime(trip.scheduled_start)} · {trip.pickup} → {trip.destination}{distance != null ? ` · ${distance.toLocaleString('vi-VN')} km` : ''}</span>
-            <small>Lý do: {trip.adhoc_reason || '—'}</small>
+            {adhocAwaitingReport(trip)
+              ? <small className="adhoc-awaiting-report"><Icon name="clock" size={12} />Chuyến nhanh · tài xế chưa gửi báo cáo</small>
+              : <small>Báo cáo: {adhocReportText(trip) || '—'}</small>}
           </div>
           <div className="adhoc-review-actions">
             <button type="button" className="secondary-button compact" onClick={() => setSelectedTrip(trip)}>Xem chi tiết</button>
@@ -305,7 +309,9 @@ export function DispatchPage() {
             <p className="dispatch-route"><span>{trip.pickup}</span><Icon name="arrow-right" size={14} /><strong>{trip.destination}</strong></p>
             {checklistHasIssue && <div className="checklist-alert"><Icon name="incident" size={14} />Checklist có mục Không: {checklist?.notes || 'Chưa có ghi chú'}</div>}
             <div className="dispatch-meta"><span><Icon name="hospital" size={14} />{PURPOSE_LABELS[trip.purpose]}</span><span><Icon name="clock" size={14} />Về {formatDateTime(trip.expected_end)}</span>{trip.contact_phone && <a href={`tel:${trip.contact_phone}`}><Icon name="phone" size={14} />{trip.contact_phone}</a>}</div>
-            {trip.is_adhoc && <span className={`adhoc-chip ${trip.adhoc_report_status ?? ''}`}><Icon name="zap" size={12} />Đột xuất · {ADHOC_REPORT_LABELS[trip.adhoc_report_status ?? 'pending_review']}</span>}
+            {trip.is_adhoc && <span className={`adhoc-chip ${trip.adhoc_report_status ?? ''}`}><Icon name="zap" size={12} />Đột xuất · {adhocAwaitingReport(trip) ? 'Chưa gửi báo cáo' : ADHOC_REPORT_LABELS[trip.adhoc_report_status ?? 'pending_review']}</span>}
+            {trip.return_of_trip_id && <span className="return-trip-chip"><Icon name="refresh" size={12} />Chuyến về tự động</span>}
+            {!trip.return_of_trip_id && data.trips.some((item) => item.return_of_trip_id === trip.id && item.status !== 'cancelled') && <span className="return-trip-chip outbound"><Icon name="refresh" size={12} />Đã có chuyến về</span>}
           </div>
           <div className="dispatch-actions">
             <button className="secondary-button compact" onClick={() => setSelectedTrip(trip)}>Xem chi tiết</button>
@@ -321,13 +327,21 @@ export function DispatchPage() {
       })}</div> : <EmptyState icon="bus" title="Không có chuyến phù hợp" />}
     </section>}
 
-    {showCreate && <TripFormModal initialRequestId={createRequestId ?? undefined} onClose={() => { setShowCreate(false); setCreateRequestId(null) }} onSubmit={async (input, planFiles) => {
-      await createTrip(input, planFiles)
+    {showCreate && <TripFormModal initialRequestId={createRequestId ?? undefined} onClose={() => { setShowCreate(false); setCreateRequestId(null) }} onSubmit={async (input, planFiles, returnPlan) => {
+      const created = await createTrip(input, planFiles)
       setShowCreate(false)
       setCreateRequestId(null)
-      setMessage({ text: input.vehicle_request_id
+      const base = input.vehicle_request_id
         ? 'Đã tạo chuyến từ đề nghị đã được Hành chính duyệt. Tài xế đã nhận được chuyến.'
-        : 'Đã tạo yêu cầu điều xe. Hành chính điều phối duyệt xong là chuyến được giao cho tài xế.' })
+        : 'Đã tạo yêu cầu điều xe. Hành chính điều phối duyệt xong là chuyến được giao cho tài xế.'
+      if (!returnPlan) { setMessage({ text: base }); return }
+      // v3.1.0: tạo kèm chuyến về. Chuyến đi đã lưu nên lỗi chuyến về chỉ báo, không hủy chuyến đi.
+      try {
+        await createReturnTrip(created.id, returnPlan.scheduled_start, returnPlan.expected_end)
+        setMessage({ text: `${base} Hệ thống đã tạo kèm chuyến về lúc ${formatDateTime(returnPlan.scheduled_start)}.` })
+      } catch (error) {
+        setMessage({ text: `${base} Chưa tạo được chuyến về: ${getErrorMessage(error, 'lỗi không xác định')}. Hãy tạo chuyến về thủ công.`, error: true })
+      }
     }} />}
 
     {editingTrip && <TripFormModal trip={editingTrip} onClose={() => setEditingTrip(null)} onSubmit={async (input) => {
@@ -553,7 +567,7 @@ export function TripDetailModal({ trip, canManage, showLocation = true, onClose,
         <span className={trip.status === 'completed' ? 'done' : ''}>3. Hoàn tất chuyến</span>
         <span className={trip.adhoc_report_status && trip.adhoc_report_status !== 'pending_review' ? 'done' : ''}>4. Hành chính/Điều phối xác nhận</span>
       </div>
-      <div className="adhoc-reason-box"><strong>Lý do phát sinh:</strong> {trip.adhoc_reason || '—'}</div>
+      <div className="adhoc-reason-box"><strong>Báo cáo của tài xế:</strong> {adhocAwaitingReport(trip) ? 'Chuyến nhanh — tài xế chưa gửi báo cáo' : adhocReportText(trip) || '—'}{trip.adhoc_reported_at && <small> · gửi lúc {formatDateTime(trip.adhoc_reported_at)}</small>}</div>
       {trip.adhoc_reviewed_at && <p className="approval-explain">{trip.adhoc_report_status === 'flagged' ? 'Yêu cầu giải trình' : 'Xác nhận'} bởi {adhocReviewer?.full_name ?? 'Hành chính/Điều phối'} lúc {formatDateTime(trip.adhoc_reviewed_at)}{trip.adhoc_review_note ? ` · ${trip.adhoc_review_note}` : ''}</p>}
       {reviewMessage && <div className={`inline-message ${reviewMessage.error ? 'error' : ''}`}>{reviewMessage.text}</div>}
       {canAdhocReview && trip.adhoc_report_status === 'pending_review' && <div className="adhoc-review-actions"><AdhocReviewButtons trip={trip} onDone={(text, error) => setReviewMessage({ text, error })} /></div>}
@@ -607,7 +621,10 @@ export function TripDetailModal({ trip, canManage, showLocation = true, onClose,
   </Modal>
 }
 
-function TripFormModal({ trip, initialRequestId, onClose, onSubmit }: { trip?: Trip; initialRequestId?: string; onClose: () => void; onSubmit: (input: CreateTripInput, planFiles?: File[]) => Promise<void> }) {
+type ReturnTripPlan = { scheduled_start: string; expected_end: string }
+const RETURN_TRIP_DEFAULT_MS = 2 * 60 * 60 * 1000
+
+function TripFormModal({ trip, initialRequestId, onClose, onSubmit }: { trip?: Trip; initialRequestId?: string; onClose: () => void; onSubmit: (input: CreateTripInput, planFiles?: File[], returnPlan?: ReturnTripPlan | null) => Promise<void> }) {
   const { data } = useData()
   const eligibleVehicles = data.vehicles.filter((vehicle) => vehicle.id === trip?.vehicle_id || !['maintenance', 'out_of_service'].includes(vehicle.status))
   const { onlineIds } = usePresence()
@@ -631,7 +648,14 @@ function TripFormModal({ trip, initialRequestId, onClose, onSubmit }: { trip?: T
     vehicle_request_id: trip?.vehicle_request_id ?? initialRequest?.id ?? '',
     existing_plan_path: trip?.plan_document_path ?? initialRequest?.plan_document_path ?? '',
     approved_plan: Boolean(trip?.approved_plan || initialRequest?.plan_document_path),
+    // v3.1.0: giao chuyến đi là tạo luôn chuyến về (mặc định bật khi tạo mới).
+    auto_return: !trip,
+    return_start: '',
+    return_end: '',
   })
+  // Giờ chuyến về mặc định bám theo "Dự kiến về" của chuyến đi cho tới khi người dùng tự sửa.
+  const returnStartValue = form.return_start || form.expected_end
+  const returnEndValue = form.return_end || (returnStartValue ? toDateTimeLocal(new Date(new Date(returnStartValue).getTime() + RETURN_TRIP_DEFAULT_MS)) : '')
   const [planFiles, setPlanFiles] = useState<File[]>([])
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -652,6 +676,22 @@ function TripFormModal({ trip, initialRequestId, onClose, onSubmit }: { trip?: T
         return newStart < existingEnd && existingStart < newEnd
       })
       if (conflict) throw new Error('Xe hoặc tài xế đã có chuyến trùng khoảng thời gian này.')
+      let returnPlan: ReturnTripPlan | null = null
+      if (!trip && form.auto_return) {
+        const returnStart = new Date(returnStartValue).getTime()
+        const returnEnd = new Date(returnEndValue).getTime()
+        if (!Number.isFinite(returnStart) || !Number.isFinite(returnEnd) || returnEnd <= returnStart) throw new Error('Giờ kết thúc chuyến về phải sau giờ xuất phát chuyến về.')
+        if (returnStart < newEnd) throw new Error('Chuyến về phải xuất phát từ giờ “Dự kiến tới nơi” của chuyến đi trở đi.')
+        const returnConflict = data.trips.some((item) => {
+          if (item.status === 'cancelled' || item.status === 'completed') return false
+          if (item.vehicle_id !== form.vehicle_id && item.driver_id !== form.driver_id) return false
+          const existingStart = new Date(item.scheduled_start).getTime()
+          const existingEnd = item.expected_end ? new Date(item.expected_end).getTime() : existingStart + 60 * 60 * 1000
+          return returnStart < existingEnd && existingStart < returnEnd
+        })
+        if (returnConflict) throw new Error('Xe hoặc tài xế đã có chuyến trùng giờ chuyến về. Hãy đổi giờ về hoặc bỏ chọn tạo chuyến về.')
+        returnPlan = { scheduled_start: new Date(returnStart).toISOString(), expected_end: new Date(returnEnd).toISOString() }
+      }
       await onSubmit({
         vehicle_id: form.vehicle_id,
         driver_id: form.driver_id,
@@ -667,7 +707,7 @@ function TripFormModal({ trip, initialRequestId, onClose, onSubmit }: { trip?: T
         vehicle_request_id: form.vehicle_request_id || undefined,
         existing_plan_path: form.existing_plan_path || undefined,
         approved_plan: Boolean(form.existing_plan_path || planFiles.length),
-      }, planFiles)
+      }, planFiles, returnPlan)
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     } finally {
@@ -705,7 +745,14 @@ function TripFormModal({ trip, initialRequestId, onClose, onSubmit }: { trip?: T
     <label>Loại chuyến<select value={form.purpose} onChange={(event) => setForm({ ...form, purpose: event.target.value as TripPurpose })}>{(Object.keys(PURPOSE_LABELS) as TripPurpose[]).map((key) => <option key={key} value={key}>{PURPOSE_LABELS[key]}</option>)}</select></label>
     <label>Số người<input type="number" min="0" value={form.passenger_count} onChange={(event) => setForm({ ...form, passenger_count: event.target.value })} /></label>
     <label>Giờ xuất phát<VietnamDateInput mode="datetime" value={form.scheduled_start} onChange={(value) => setForm({ ...form, scheduled_start: value })} required /></label>
-    <label>Dự kiến về<VietnamDateInput mode="datetime" value={form.expected_end} onChange={(value) => setForm({ ...form, expected_end: value })} /></label>
+    <label>{!trip && form.auto_return ? 'Dự kiến tới nơi / xong việc' : 'Dự kiến về'}<VietnamDateInput mode="datetime" value={form.expected_end} onChange={(value) => setForm({ ...form, expected_end: value })} /></label>
+    {!trip && <div className="return-trip-option span-2">
+      <label className="return-trip-toggle"><input type="checkbox" checked={form.auto_return} onChange={(event) => setForm({ ...form, auto_return: event.target.checked })} /><span><strong>Tự động tạo chuyến về</strong><small>Cùng xe, cùng tài xế, đảo điểm đón ↔ điểm đến. Hành chính duyệt chuyến đi là chuyến về được duyệt theo; tài xế bấm “Nối chuyến” để chạy chuyến về, không cần chụp lại KM.</small></span></label>
+      {form.auto_return && <div className="return-trip-times">
+        <label>Giờ xuất phát về<VietnamDateInput mode="datetime" value={returnStartValue} onChange={(value) => setForm({ ...form, return_start: value })} required /></label>
+        <label>Dự kiến về tới nơi<VietnamDateInput mode="datetime" value={returnEndValue} onChange={(value) => setForm({ ...form, return_end: value })} required /></label>
+      </div>}
+    </div>}
     <label className="span-2">Điểm đón<input value={form.pickup} onChange={(event) => setForm({ ...form, pickup: event.target.value })} required /></label>
     <label className="span-2">Điểm đến<input value={form.destination} onChange={(event) => setForm({ ...form, destination: event.target.value })} placeholder="Xã, bệnh viện hoặc địa chỉ" required /></label>
     <label>Người liên hệ<input value={form.contact_name} onChange={(event) => setForm({ ...form, contact_name: event.target.value })} /></label>

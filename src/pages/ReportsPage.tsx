@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react'
 import { Icon, iconFromEmoji } from '../components/Icon'
 import { useData } from '../context/DataContext'
 import { VietnamDateInput } from '../components/VietnamDateInput'
-import { ADHOC_REPORT_LABELS, EXPENSE_LABELS, PURPOSE_LABELS } from '../lib/constants'
+import { ADHOC_REPORT_LABELS, EXPENSE_LABELS, PURPOSE_LABELS, adhocReportText } from '../lib/constants'
 import { formatCurrency, formatDate, formatDateTime, todayKey } from '../lib/utils'
 import type { AppData, Expense, ExpenseType, Trip, TripPurpose, Vehicle } from '../types/models'
 
@@ -266,7 +266,7 @@ export function ReportsPage() {
       data.profiles.find((item) => item.id === trip.driver_id)?.full_name ?? '',
       trip.pickup,
       trip.destination,
-      trip.adhoc_reason ?? '',
+      adhocReportText(trip),
       trip.start_odometer != null && trip.end_odometer != null ? Math.max(0, trip.end_odometer - trip.start_odometer) : '',
       trip.status,
       ADHOC_REPORT_LABELS[trip.adhoc_report_status ?? 'pending_review'],
@@ -364,12 +364,12 @@ export function ReportsPage() {
           const vehicle = data.vehicles.find((item) => item.id === trip.vehicle_id)
           const driver = data.profiles.find((item) => item.id === trip.driver_id)
           const km = trip.start_odometer != null && trip.end_odometer != null ? Math.max(0, trip.end_odometer - trip.start_odometer) : null
-          return <tr key={trip.id}><td>{formatDateTime(trip.started_at ?? trip.scheduled_start)}</td><td><strong>{vehicle?.plate_number ?? '—'}</strong><small>{driver?.full_name ?? '—'}</small></td><td><strong>{trip.destination}</strong><small>{trip.pickup}</small></td><td>{trip.adhoc_reason || '—'}</td><td>{km != null ? km.toLocaleString('vi-VN') : '—'}</td><td><span className={`adhoc-chip ${trip.adhoc_report_status ?? ''}`}>{ADHOC_REPORT_LABELS[trip.adhoc_report_status ?? 'pending_review']}</span>{trip.adhoc_review_note && <small>{trip.adhoc_review_note}</small>}</td></tr>
+          return <tr key={trip.id}><td>{formatDateTime(trip.started_at ?? trip.scheduled_start)}</td><td><strong>{vehicle?.plate_number ?? '—'}</strong><small>{driver?.full_name ?? '—'}</small></td><td><strong>{trip.destination}</strong><small>{trip.pickup}</small></td><td>{adhocReportText(trip) || 'Chưa báo cáo'}</td><td>{km != null ? km.toLocaleString('vi-VN') : '—'}</td><td><span className={`adhoc-chip ${trip.adhoc_report_status ?? ''}`}>{ADHOC_REPORT_LABELS[trip.adhoc_report_status ?? 'pending_review']}</span>{trip.adhoc_review_note && <small>{trip.adhoc_review_note}</small>}</td></tr>
         })}</tbody></table></div>
         <div className="report-mobile-cards">{report.adhoc.trips.map((trip) => {
           const vehicle = data.vehicles.find((item) => item.id === trip.vehicle_id)
           const driver = data.profiles.find((item) => item.id === trip.driver_id)
-          return <article key={trip.id}><div className="report-card-title"><strong>{trip.destination}</strong><span>{formatDate(trip.scheduled_start)}</span></div><small>{vehicle?.plate_number ?? '—'} · {driver?.full_name ?? '—'}</small><small>Lý do: {trip.adhoc_reason || '—'}</small><span className={`adhoc-chip ${trip.adhoc_report_status ?? ''}`}>{ADHOC_REPORT_LABELS[trip.adhoc_report_status ?? 'pending_review']}</span></article>
+          return <article key={trip.id}><div className="report-card-title"><strong>{trip.destination}</strong><span>{formatDate(trip.scheduled_start)}</span></div><small>{vehicle?.plate_number ?? '—'} · {driver?.full_name ?? '—'}</small><small>Báo cáo: {adhocReportText(trip) || 'Chưa báo cáo'}</small><span className={`adhoc-chip ${trip.adhoc_report_status ?? ''}`}>{ADHOC_REPORT_LABELS[trip.adhoc_report_status ?? 'pending_review']}</span></article>
         })}</div>
       </> : <p className="muted">Không có chuyến đột xuất trong kỳ.</p>}
     </section>

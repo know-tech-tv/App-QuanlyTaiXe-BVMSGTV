@@ -14,7 +14,9 @@ import type { NavicomVehicleState } from './navicom'
  */
 export type CameraLiveness = 'online' | 'offline' | 'unknown'
 
-export const CAMERA_WARMUP_MS = 6_000
+// v3.1: 3 giây (trước 6 giây). Trạng thái online giờ lấy từ API realtime của CMSV6 nên
+// khi app thấy "online" thì đầu ghi đã đăng ký luồng video, chỉ cần chờ ngắn.
+export const CAMERA_WARMUP_MS = 3_000
 const GPS_FRESH_MS = 3 * 60_000
 export const GATEWAY_FAILURES_BEFORE_ERROR = 3
 
@@ -38,9 +40,11 @@ export function useCameraLifecycle(state: NavicomVehicleState | null | undefined
   const [waking, setWaking] = useState(false)
   const previousKeyRef = useRef<string | null>(null)
 
+  const hasState = Boolean(state)
   useEffect(() => {
     const previous = previousKeyRef.current
-    previousKeyRef.current = sessionKey
+    // Chưa có dữ liệu lần nào (trang vừa mở) thì không tính là "vừa nổ máy".
+    previousKeyRef.current = hasState ? sessionKey : null
     // Lần đầu mở trang: không cần chờ, phát ngay nếu xe đang online.
     if (previous == null || previous === sessionKey || liveness !== 'online') {
       if (liveness !== 'online') setWaking(false)
@@ -52,7 +56,7 @@ export function useCameraLifecycle(state: NavicomVehicleState | null | undefined
       setEpoch((value) => value + 1)
     }, CAMERA_WARMUP_MS)
     return () => window.clearTimeout(timer)
-  }, [liveness, sessionKey])
+  }, [hasState, liveness, sessionKey])
 
   const reload = useCallback(() => {
     setWaking(false)

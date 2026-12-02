@@ -143,3 +143,47 @@ tbody tr:hover td { background: #f6f9ff; }
 .camera-retry-button { margin-top: 6px; border: 0; border-radius: 10px; min-height: 38px; padding: 0 16px; background: var(--logo-sky); color: var(--ink-950); font-size: 13px; font-weight: 800; cursor: pointer; }
 .camera-retry-button:hover { filter: brightness(1.06); }
 .navicom-camera-pane.fleet-camera-card { min-width: 0; }
+
+/* v3.1 — nút cập nhật trạng thái nhanh trong chi tiết xe */
+.fleet-detail-actions { display: grid; justify-items: end; gap: 6px; }
+.fleet-quick-refresh { display: inline-flex; align-items: center; gap: 6px; min-height: 34px; padding: 0 12px; border: 1px solid var(--brand-200, #c9cdf0); border-radius: 10px; background: var(--brand-50, #eef0fb); color: var(--logo-navy); font-size: 12px; font-weight: 700; cursor: pointer; }
+.fleet-quick-refresh:hover:not(:disabled) { background: var(--logo-navy); color: #fff; }
+.fleet-quick-refresh:disabled { opacity: .65; cursor: progress; }
+.fleet-quick-refresh:disabled svg { animation: fleet-spin 1s linear infinite; }
+.fleet-detail-actions small { color: var(--muted); font-size: 10.5px; }
+@keyframes fleet-spin { to { transform: rotate(360deg); } }
+@media (max-width: 560px) { .fleet-detail-head { flex-wrap: wrap; } .fleet-detail-actions { justify-items: start; width: 100%; grid-template-columns: auto 1fr; align-items: center; } }
+
+/* v3.1 — chuyến về tự động (Điều phối) */
+.return-trip-option { display: grid; gap: 10px; padding: 12px 14px; border: 1px dashed var(--brand-200, #c9cdf0); border-radius: 12px; background: var(--brand-50, #eef0fb); }
+.return-trip-toggle { display: flex !important; flex-direction: row !important; align-items: flex-start; gap: 10px; cursor: pointer; }
+.return-trip-toggle input { width: 18px; height: 18px; margin-top: 2px; flex: none; accent-color: var(--logo-navy); }
+.return-trip-toggle span { display: grid; gap: 3px; }
+.return-trip-toggle strong { color: var(--logo-navy); font-size: 14px; }
+.return-trip-toggle small { color: var(--muted); font-size: 12px; font-weight: 500; line-height: 1.45; }
+.return-trip-times { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.return-trip-chip { display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 8px; border-radius: 999px; background: var(--brand-50, #eef0fb); color: var(--logo-navy); font-size: 11px; font-weight: 700; width: fit-content; }
+.return-trip-chip.outbound { background: transparent; border: 1px solid var(--brand-200, #c9cdf0); }
+.trip-chain-badge.return { background: #e8f6ef; color: #17714a; }
+.adhoc-awaiting-report { display: inline-flex; align-items: center; gap: 4px; color: var(--warning) !important; font-weight: 700; }
+
+/* v3.1 — chuyến nhanh & báo cáo sau (Tài xế) */
+.quick-purpose-chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.quick-purpose-chips button { min-height: 36px; padding: 0 12px; border: 1px solid var(--brand-200, #c9cdf0); border-radius: 999px; background: var(--surface); color: var(--logo-navy); font-size: 13px; font-weight: 600; cursor: pointer; }
+.quick-purpose-chips button.active { background: var(--logo-navy); border-color: var(--logo-navy); color: #fff; }
+.quick-trip-more { display: grid; gap: 12px; border-top: 1px solid var(--brand-100, #e2e5f7); padding-top: 10px; }
+.quick-trip-more summary { cursor: pointer; color: var(--logo-navy); font-size: 13px; font-weight: 700; list-style: revert; }
+.quick-trip-more[open] summary { margin-bottom: 4px; }
+.driver-report-reminder { display: grid; gap: 8px; }
+.driver-report-item { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 12px; width: 100%; padding: 12px; border: 1px solid #f3d38a; border-radius: 14px; background: #fff8e6; text-align: left; cursor: pointer; }
+.driver-report-item > span:nth-child(2) { display: grid; gap: 2px; min-width: 0; }
+.driver-report-item strong { color: var(--logo-navy); font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.driver-report-item small { color: var(--muted); font-size: 12px; }
+.driver-report-cta { padding: 6px 12px; border-radius: 999px; background: var(--warning, #b7791f); color: #fff; font-size: 12px; font-weight: 700; }
+@media (max-width: 560px) { .return-trip-times { grid-template-columns: 1fr; } }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .quick-purpose-chips button:not(.active) { background: transparent; }
+  :root:not([data-theme="light"]) .driver-report-item { background: rgba(243, 211, 138, .12); border-color: rgba(243, 211, 138, .4); }
+}
+:root[data-theme="dark"] .quick-purpose-chips button:not(.active) { background: transparent; }
+:root[data-theme="dark"] .driver-report-item { background: rgba(243, 211, 138, .12); border-color: rgba(243, 211, 138, .4); }

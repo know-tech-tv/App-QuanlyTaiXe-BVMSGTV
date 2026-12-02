@@ -57,6 +57,9 @@ export function navicomGatewayConfigured() {
   return Boolean(gatewayBase)
 }
 
+/** v3.1: mỗi request tối đa 20 giây để không treo trang khi máy chủ CMSV6 chậm. */
+export const NAVICOM_REQUEST_TIMEOUT_MS = 20_000
+
 async function navicomFetch<T>(path: string, signal?: AbortSignal): Promise<T> {
   const headers: Record<string, string> = { Accept: 'application/json' }
   if (supabase) {
@@ -64,28 +67,46 @@ async function navicomFetch<T>(path: string, signal?: AbortSignal): Promise<T> {
     const token = data.session?.access_token
     if (token) headers.Authorization = `Bearer ${token}`
   }
-  const response = await fetch(`${gatewayBase}${path}`, {
-    method: 'GET',
-    credentials: 'same-origin',
-    headers,
-    signal,
-  })
-  let body: unknown = null
-  try { body = await response.json() } catch { /* ignore */ }
-  if (!response.ok) {
-    const message = body && typeof body === 'object' && 'message' in body ? String((body as { message?: unknown }).message ?? '') : ''
-    throw new Error(message || `Navicom gateway trả về HTTP ${response.status}.`)
+  const controller = new AbortController()
+  let timedOut = false
+  const timer = window.setTimeout(() => { timedOut = true; controller.abort() }, NAVICOM_REQUEST_TIMEOUT_MS)
+  const forwardAbort = () => controller.abort()
+  if (signal?.aborted) controller.abort()
+  signal?.addEventListener('abort', forwardAbort, { once: true })
+  try {
+    const response = await fetch(`${gatewayBase}${path}`, {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers,
+      signal: controller.signal,
+    })
+    let body: unknown = null
+    try { body = await response.json() } catch { /* ignore */ }
+    if (!response.ok) {
+      const message = body && typeof body === 'object' && 'message' in body ? String((body as { message?: unknown }).message ?? '') : ''
+      throw new Error(message || `Navicom gateway trả về HTTP ${response.status}.`)
+    }
+    return body as T
+  } catch (error) {
+    if (timedOut) throw new Error('Máy chủ Navicom phản hồi quá chậm (hơn 20 giây). Hệ thống sẽ tự thử lại.')
+    throw error
+  } finally {
+    window.clearTimeout(timer)
+    signal?.removeEventListener('abort', forwardAbort)
   }
-  return body as T
 }
 
 export function fetchNavicomHealth(signal?: AbortSignal) {
   return navicomFetch<{ ok: boolean; mode?: string; configured?: boolean; message?: string }>('/health', signal)
 }
 
-export function fetchNavicomVehicleState(deviceId: string, channelCount?: number | null, signal?: AbortSignal) {
+export function fetchNavicomVehicleState(deviceId: string, channelCount?: number | null, signal?: AbortSignal, options: { fresh?: boolean } = {}) {
   const count = Number(channelCount)
-  const query = Number.isFinite(count) && count > 0 ? `?channels=${encodeURIComponent(String(Math.round(count)))}` : ''
+  const params = new URLSearchParams()
+  if (Number.isFinite(count) && count > 0) params.set('channels', String(Math.round(count)))
+  // fresh=1: nút "Làm mới" bỏ qua bộ nhớ đệm ngắn của gateway, hỏi thẳng CMSV6.
+  if (options.fresh) params.set('fresh', '1')
+  const query = params.toString() ? `?${params}` : ''
   return navicomFetch<NavicomVehicleState>(`/vehicle/${encodeURIComponent(deviceId)}${query}`, signal)
 }
 

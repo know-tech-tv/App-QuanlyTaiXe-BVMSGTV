@@ -120,23 +120,50 @@ function loginPasswordVariants(password) {
   return variants.filter((item, index, arr) => arr.findIndex((other) => other.value === item.value) === index)
 }
 
+// v3.1: chỉ một lần đăng nhập chạy tại một thời điểm (các request đồng thời dùng chung),
+// thử trước cấu hình đã đăng nhập thành công lần trước, và tạm dừng ngắn sau khi thất bại
+// để không dồn hàng chục lần đăng nhập vào CMSV6 khi máy chủ CMSV6 chậm.
+let loginInFlight = null
+let lastGoodLogin = null
+let loginFailure = null
+
 export async function cmsv6Login(force = false) {
   const ttlMs = numberEnv('NAVICOM_CMSV6_SESSION_TTL_SECONDS', 1200) * 1000
   if (!force && sessionCache?.jsession && Date.now() - sessionCache.createdAt < ttlMs) return sessionCache
+  if (loginInFlight) return loginInFlight
+  const backoffMs = numberEnv('NAVICOM_CMSV6_LOGIN_BACKOFF_MS', 15000)
+  if (!force && loginFailure && Date.now() - loginFailure.at < backoffMs) throw loginFailure.error
+  loginInFlight = performLogin()
+    .then((session) => { loginFailure = null; return session })
+    .catch((error) => { loginFailure = { at: Date.now(), error }; throw error })
+    .finally(() => { loginInFlight = null })
+  return loginInFlight
+}
 
+async function performLogin() {
   const account = env('NAVICOM_USERNAME')
   const password = env('NAVICOM_PASSWORD')
   if (!account || !password) throw new Error('Thiếu NAVICOM_USERNAME hoặc NAVICOM_PASSWORD.')
+  const loginTimeout = numberEnv('NAVICOM_CMSV6_LOGIN_TIMEOUT_MS', 8000)
+
+  const combos = []
+  for (const root of candidateApiRoots()) {
+    for (const variant of loginPasswordVariants(password)) combos.push({ root, variant })
+  }
+  if (lastGoodLogin) {
+    const isGood = (item) => Number(item.root === lastGoodLogin.root && item.variant.label === lastGoodLogin.label)
+    combos.sort((a, b) => isGood(b) - isGood(a))
+  }
 
   const attempts = []
-  for (const root of candidateApiRoots()) {
-    for (const variant of loginPasswordVariants(password)) {
+  for (const { root, variant } of combos) {
+    {
       const url = buildActionUrl(root, 'StandardApiAction_login.action', {
         account,
         password: variant.value,
       })
       try {
-        const { data, finalUrl } = await fetchJson(url)
+        const { data, finalUrl } = await fetchJson(url, loginTimeout)
         const jsession = sessionFrom(data)
         const code = resultCode(data)
         attempts.push({ root, password_mode: variant.label, result: code, session: Boolean(jsession) })
@@ -152,6 +179,7 @@ export async function cmsv6Login(force = false) {
             passwordMode: variant.label,
             accountName: data.account_name || data.accountName || null,
           }
+          lastGoodLogin = { root, label: variant.label }
           return sessionCache
         }
       } catch (error) {
@@ -219,42 +247,11 @@ function pickLatestTrack(tracks) {
   })[0]
 }
 
-async function queryTrackWithSession(session, deviceId, minutes) {
-  const end = new Date()
-  const begin = new Date(end.getTime() - minutes * 60_000)
-  const url = buildActionUrl(session.apiRoot, 'StandardApiAction_queryTrackDetail.action', {
-    devIdno: deviceId,
-    begintime: cmsDate(begin),
-    endtime: cmsDate(end),
-    toMap: env('NAVICOM_CMSV6_MAP_TYPE', '1'),
-    geoaddress: '1',
-    jsession: session.jsession,
-  })
-  const { data } = await fetchJson(url, numberEnv('NAVICOM_CMSV6_TIMEOUT_MS', 15000))
-  return data
-}
-
 function looksLikeSessionFailure(data) {
   const code = resultCode(data)
   if (code == null || code === 0) return false
   const text = JSON.stringify(data).toLowerCase()
   return code === 1 || code === 2 || text.includes('session') || text.includes('login') || text.includes('not logged')
-}
-
-async function queryLatestTrack(deviceId) {
-  let session = await cmsv6Login(false)
-  const primaryMinutes = Math.max(5, numberEnv('NAVICOM_CMSV6_LOOKBACK_MINUTES', 30))
-  let data = await queryTrackWithSession(session, deviceId, primaryMinutes)
-  if (looksLikeSessionFailure(data)) {
-    session = await cmsv6Login(true)
-    data = await queryTrackWithSession(session, deviceId, primaryMinutes)
-  }
-  let latest = pickLatestTrack(data?.tracks)
-  if (!latest && boolEnv('NAVICOM_CMSV6_FALLBACK_24H', true)) {
-    data = await queryTrackWithSession(session, deviceId, 24 * 60)
-    latest = pickLatestTrack(data?.tracks)
-  }
-  return { session, latest, rawResult: resultCode(data), trackCount: Array.isArray(data?.tracks) ? data.tracks.length : 0 }
 }
 
 function playerBaseUrl(session) {
@@ -297,6 +294,10 @@ function ignitionFrom(track) {
   const n = parseNumber(raw)
   if (n === 0) return false
   if (n === 1) return true
+  // getDeviceStatus không có trường `ac`: ACC nằm trong bit của s1 (mặc định bit 1, cấu hình được).
+  const s1 = parseNumber(track?.s1)
+  const bit = numberEnv('NAVICOM_CMSV6_ACC_S1_BIT', 1)
+  if (s1 != null && bit >= 0) return ((Math.trunc(s1) >> bit) & 1) === 1
   return null
 }
 
@@ -429,11 +430,14 @@ function matchesDevice(item, deviceId) {
 
 async function queryRealtimeStatus(session, deviceId) {
   if (!boolEnv('NAVICOM_CMSV6_REALTIME_STATUS', true)) return { online: null, status: null }
-  const timeout = numberEnv('NAVICOM_CMSV6_STATUS_TIMEOUT_MS', 6000)
+  const timeout = numberEnv('NAVICOM_CMSV6_STATUS_TIMEOUT_MS', 5000)
   const [olResult, statusResult] = await Promise.allSettled([
     fetchJson(buildActionUrl(session.apiRoot, 'StandardApiAction_getDeviceOlStatus.action', { devIdno: deviceId, jsession: session.jsession }), timeout),
-    fetchJson(buildActionUrl(session.apiRoot, 'StandardApiAction_getDeviceStatus.action', { devIdno: deviceId, toMap: env('NAVICOM_CMSV6_MAP_TYPE', '1'), geoaddress: '1', jsession: session.jsession }), timeout),
+    fetchJson(buildActionUrl(session.apiRoot, 'StandardApiAction_getDeviceStatus.action', { devIdno: deviceId, toMap: env('NAVICOM_CMSV6_MAP_TYPE', '1'), geoaddress: env('NAVICOM_CMSV6_STATUS_GEOADDRESS', '1'), jsession: session.jsession }), timeout),
   ])
+
+  const sessionExpired = [olResult, statusResult].some((item) => item.status === 'fulfilled' && looksLikeSessionFailure(item.value.data))
+  if (sessionExpired) return { online: null, status: null, sessionExpired: true }
 
   let online = null
   if (olResult.status === 'fulfilled' && resultCode(olResult.value.data) === 0) {
@@ -461,18 +465,87 @@ function trackOnlineTransition(deviceId, online) {
   return previous
 }
 
+// ---------------------------------------------------------------------------
+// v3.1: trạng thái xe nhanh
+// - Hỏi trạng thái realtime (getDeviceOlStatus + getDeviceStatus, song song) TRƯỚC.
+//   Nếu đã có tọa độ thì KHÔNG gọi lịch sử hành trình (queryTrackDetail rất chậm).
+// - Lịch sử 30 phút chỉ dùng khi realtime không có tọa độ; lịch sử 24 giờ tối đa
+//   1 lần / 10 phút / thiết bị và nhớ "vị trí cuối cùng" để không gọi lại liên tục.
+// - Các request cùng thiết bị chạy đồng thời dùng chung 1 lần gọi CMSV6, kết quả nhớ
+//   ngắn (mặc định 2,5 giây); `fresh` (nút Làm mới) bỏ qua bộ nhớ đệm.
+// ---------------------------------------------------------------------------
+const stateCache = new Map()
+const stateInFlight = new Map()
+const lastKnownTrack = new Map()
+
 export async function cmsv6VehicleState(deviceId, options = {}) {
   const requestedCount = Number(options.channelCount)
   const configuredCount = Number.isFinite(requestedCount) && requestedCount > 0 ? requestedCount : numberEnv('NAVICOM_CMSV6_CHANNELS', 2)
   const channelCount = Math.min(2, Math.max(1, configuredCount))
-  const { session, latest: trackLatest, rawResult, trackCount } = await queryLatestTrack(deviceId)
-  const realtime = await queryRealtimeStatus(session, deviceId).catch(() => ({ online: null, status: null }))
+  const key = `${deviceId}|${channelCount}`
+  const maxAge = options.fresh ? 0 : numberEnv('NAVICOM_CMSV6_STATE_CACHE_MS', 2500)
+  const cached = stateCache.get(key)
+  if (cached && Date.now() - cached.at <= maxAge) return cached.value
+  const running = stateInFlight.get(key)
+  if (running) return running
+  const work = computeVehicleState(deviceId, channelCount)
+    .then((value) => { stateCache.set(key, { at: Date.now(), value }); return value })
+    .finally(() => stateInFlight.delete(key))
+  stateInFlight.set(key, work)
+  return work
+}
 
-  // Dùng điểm GPS mới hơn giữa trạng thái realtime và lịch sử hành trình.
-  const trackAt = trackLatest ? trackTimestamp(trackLatest) : null
+async function trackFallback(session, deviceId) {
+  const trackTimeout = numberEnv('NAVICOM_CMSV6_TRACK_TIMEOUT_MS', 8000)
+  const primaryMinutes = Math.max(5, numberEnv('NAVICOM_CMSV6_LOOKBACK_MINUTES', 30))
+  const query = async (minutes) => {
+    const end = new Date()
+    const begin = new Date(end.getTime() - minutes * 60_000)
+    const url = buildActionUrl(session.apiRoot, 'StandardApiAction_queryTrackDetail.action', {
+      devIdno: deviceId, begintime: cmsDate(begin), endtime: cmsDate(end),
+      toMap: env('NAVICOM_CMSV6_MAP_TYPE', '1'), geoaddress: '1', jsession: session.jsession,
+    })
+    return (await fetchJson(url, trackTimeout)).data
+  }
+  let data = await query(primaryMinutes)
+  let latest = pickLatestTrack(data?.tracks)
+  const known = lastKnownTrack.get(deviceId)
+  if (latest) {
+    lastKnownTrack.set(deviceId, { track: latest, checkedAt: Date.now() })
+  } else if (boolEnv('NAVICOM_CMSV6_FALLBACK_24H', true)) {
+    const recheckMs = numberEnv('NAVICOM_CMSV6_FALLBACK_RECHECK_MINUTES', 10) * 60_000
+    if (known && Date.now() - known.checkedAt < recheckMs) {
+      latest = known.track
+    } else {
+      data = await query(24 * 60)
+      latest = pickLatestTrack(data?.tracks) ?? known?.track ?? null
+      lastKnownTrack.set(deviceId, { track: latest, checkedAt: Date.now() })
+    }
+  }
+  return { latest, rawResult: resultCode(data), trackCount: Array.isArray(data?.tracks) ? data.tracks.length : 0 }
+}
+
+async function computeVehicleState(deviceId, channelCount) {
+  let session = await cmsv6Login(false)
+  let realtime = await queryRealtimeStatus(session, deviceId).catch(() => ({ online: null, status: null }))
+  if (realtime.sessionExpired) {
+    session = await cmsv6Login(true)
+    realtime = await queryRealtimeStatus(session, deviceId).catch(() => ({ online: null, status: null }))
+  }
+
   const statusAt = realtime.status ? trackTimestamp(realtime.status) : null
-  const statusHasCoords = realtime.status && firstCoordinate(realtime.status, 'lat') != null && firstCoordinate(realtime.status, 'lng') != null
-  const useStatus = Boolean(statusHasCoords && statusAt && (!trackAt || Date.parse(statusAt) >= Date.parse(trackAt)))
+  const statusHasCoords = Boolean(realtime.status && firstCoordinate(realtime.status, 'lat') != null && firstCoordinate(realtime.status, 'lng') != null)
+  const useStatus = Boolean(statusHasCoords && statusAt)
+
+  let trackLatest = null
+  let rawResult = 0
+  let trackCount = 0
+  if (!useStatus) {
+    const fallback = await trackFallback(session, deviceId).catch(() => ({ latest: lastKnownTrack.get(deviceId)?.track ?? null, rawResult: null, trackCount: 0 }))
+    trackLatest = fallback.latest
+    rawResult = fallback.rawResult
+    trackCount = fallback.trackCount
+  }
   const latest = useStatus ? realtime.status : trackLatest
 
   const updatedAt = latest ? trackTimestamp(latest) : null
