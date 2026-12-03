@@ -13,11 +13,35 @@ const allowedRoles = new Set(['director', 'fleet', 'dispatcher', 'admin'])
 const authCache = new Map()
 const AUTH_CACHE_MS = 60_000
 
+// Dashboard (Trung tâm điều hành) xem GPS/camera bằng API key (supabase/migrate-v3.1.1-dashboard-api.sql),
+// kiểm qua hàm dashboard_key_ok; kết quả đúng được nhớ 5 phút, sai nhớ 1 phút để không hỏi Supabase liên tục.
+const dashboardKeys = new Map()
+async function dashboardKeyOk(supabaseUrl, anonKey, key) {
+  if (!/^[A-Za-z0-9_-]{16,200}$/.test(key)) return false
+  const hit = dashboardKeys.get(key)
+  if (hit && hit.until > Date.now()) return hit.ok
+  const response = await fetch(`${supabaseUrl}/rest/v1/rpc/dashboard_key_ok`, {
+    method: 'POST',
+    headers: { apikey: anonKey, 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify({ p_key: key }),
+  })
+  const ok = response.ok && (await response.json()) === true
+  if (dashboardKeys.size > 50) dashboardKeys.clear()
+  dashboardKeys.set(key, { ok, until: Date.now() + (ok ? 300_000 : 60_000) })
+  return ok
+}
+
 async function authorizeRequest(req) {
   if (String(process.env.NAVICOM_SKIP_AUTH || '').toLowerCase() === 'true') return { ok: true, role: 'local-test' }
   const supabaseUrl = String(process.env.SUPABASE_URL || '').replace(/\/$/, '')
   const anonKey = process.env.SUPABASE_ANON_KEY || ''
   if (!supabaseUrl || !anonKey) throw new Error('Gateway thiếu SUPABASE_URL hoặc SUPABASE_ANON_KEY để xác thực phân quyền.')
+  const dashboardKey = String(req.headers['x-dashboard-key'] || '').trim()
+  if (dashboardKey) {
+    return (await dashboardKeyOk(supabaseUrl, anonKey, dashboardKey))
+      ? { ok: true, role: 'dashboard' }
+      : { ok: false, status: 401, message: 'API key Dashboard không hợp lệ hoặc đã bị thu hồi.' }
+  }
   const authorization = String(req.headers.authorization || '')
   if (!authorization.startsWith('Bearer ')) return { ok: false, status: 401, message: 'Thiếu phiên đăng nhập hợp lệ.' }
   const cached = authCache.get(authorization)
